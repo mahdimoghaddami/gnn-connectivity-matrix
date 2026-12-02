@@ -13,9 +13,14 @@ Supported extraction targets:
 - ``schaefer200_subcort14_cifti``: 200 cortical Schaefer-2018 parcels on
   fsLR-32k/91k grayordinates + 14 subcortical CIFTI volume structures matching the
   same 214-ROI ordering as ``schaefer200_subcort14_mni``.
+- ``destrieux148_subcort14_cifti``: 148 cortical Destrieux-2009 parcels on
+  fsLR-32k/91k grayordinates (DiedrichsenLab ``fs_LR_32``) + 14 subcortical
+  CIFTI volume structures matching the same 162-ROI ordering as
+  ``destrieux148_subcort14_mni``.
 
-MNI targets share a single chunked 4D BOLD read per session when multiple MNI
-targets need extraction, halving scratch I/O. Confound regression, motion
+Both MNI targets share a single chunked 4D BOLD read and both CIFTI targets
+share a single ``dtseries.nii`` read per session when multiple targets in the same
+space need extraction, halving scratch I/O. Confound regression, motion
 censoring, and bandpass filtering are intentionally deferred to downstream
 QC-FC benchmarking so multiple denoising strategies can be compared locally
 without re-reading raw 4D fMRIPrep derivatives.
@@ -39,6 +44,7 @@ from concurrent.futures import ProcessPoolExecutor, as_completed
 import importlib.util
 import json
 from pathlib import Path
+import re
 import time
 import traceback
 from typing import Any
@@ -53,6 +59,7 @@ SUPPORTED_TARGETS: tuple[str, ...] = (
     "schaefer200_subcort14_mni",
     "destrieux148_subcort14_mni",
     "schaefer200_subcort14_cifti",
+    "destrieux148_subcort14_cifti",
 )
 
 MNI_TARGET_TO_ATLAS: dict[str, str] = {
@@ -65,6 +72,16 @@ CBIG_SCHAEFER200_FSLR32K_DLABEL_URL = (
     "stable_projects/brain_parcellation/Schaefer2018_LocalGlobal/"
     "Parcellations/HCP/fslr32k/cifti/"
     "Schaefer2018_200Parcels_7Networks_order.dlabel.nii"
+)
+
+DIEDRICHSEN_DESTRIEUX_FSLR32K_L_URL = (
+    "https://raw.githubusercontent.com/DiedrichsenLab/fs_LR_32/master/"
+    "Dextrieux.32k.L.label.gii"
+)
+
+DIEDRICHSEN_DESTRIEUX_FSLR32K_R_URL = (
+    "https://raw.githubusercontent.com/DiedrichsenLab/fs_LR_32/master/"
+    "Dextrieux.32k.R.label.gii"
 )
 
 # Exact 14 subcortical nuclei in the same order as roi_index 201..214 in
@@ -148,6 +165,173 @@ def _parse_targets(raw_targets: str) -> list[str]:
     return ordered
 
 
+def _download_if_missing(url: str, dest_path: Path) -> Path:
+    """Atomically download a static atlas file if not already cached locally."""
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    if not dest_path.exists():
+        tmp_path = dest_path.parent / f".tmp.{os.getpid()}.{dest_path.name}"
+        urllib.request.urlretrieve(url, tmp_path)
+        os.replace(tmp_path, dest_path)
+    return dest_path
+
+
+def _validate_subcort_metadata_map(base_meta_df: pd.DataFrame, n_cortical: int) -> dict[str, int]:
+    """Validate 14 trailing subcortical rows and return CIFTI structure -> 1-based ROI index map."""
+    expected_total = n_cortical + len(CIFTI_SUBCORTICAL_ORDER)
+    if len(base_meta_df) != expected_total:
+        raise ValueError(
+            f"Expected {expected_total} ROIs ({n_cortical} cortical + {len(CIFTI_SUBCORTICAL_ORDER)} "
+            f"subcortical) in metadata, got {len(base_meta_df)}."
+        )
+    subcort_rows = base_meta_df.iloc[n_cortical:]
+    subcort_struct_to_roi: dict[str, int] = {}
+    for offset, (cifti_struct, expected_roi_name) in enumerate(CIFTI_SUBCORTICAL_ORDER):
+        row = subcort_rows.iloc[offset]
+        actual_name = str(row["roi_name"]).strip()
+        actual_idx = int(row["roi_index"])
+        expected_idx = n_cortical + 1 + offset
+        if actual_name != expected_roi_name or actual_idx != expected_idx:
+            raise ValueError(
+                f"Subcortical metadata mismatch at row {n_cortical + offset}: "
+                f"expected ({expected_idx}, {expected_roi_name}), got ({actual_idx}, {actual_name})."
+            )
+        subcort_struct_to_roi[cifti_struct] = actual_idx
+    return subcort_struct_to_roi
+
+
+def _canonical_destrieux_name(name: str) -> str:
+    """Normalize FreeSurfer/GIFTI Destrieux region names to a common comparison form."""
+    s = name.strip().lower()
+    s = re.sub(r"^(ctx[_-]?[lr]h[_-]|[lr]h[_.\s-]|[lr][_.\s-])", "", s)
+    s = s.replace("&", "_and_")
+    s = re.sub(r"[^a-z0-9]+", "_", s).strip("_")
+    return s
+
+
+def _build_cifti_destrieux148_gii_lut(
+    lh_gii_path: Path,
+    rh_gii_path: Path,
+    base_meta_df: pd.DataFrame,
+) -> dict[str, Any]:
+    """Build cortical fsLR-32k vertex-to-ROI lookup arrays from L/R Destrieux label GIFTI files."""
+    for p in (lh_gii_path, rh_gii_path):
+        if not p.exists():
+            raise FileNotFoundError(f"Destrieux fsLR-32k GIFTI label file not found: {p}")
+
+    subcort_struct_to_roi = _validate_subcort_metadata_map(base_meta_df, n_cortical=148)
+    ignored_canon = {"", "unknown", "medial_wall", "background", "cortex"}
+
+    cortex_vertex_to_roi: dict[str, np.ndarray] = {}
+    cortical_template_counts = np.zeros(148, dtype=np.int32)
+
+    hemi_specs = (
+        ("LH", lh_gii_path, "CIFTI_STRUCTURE_CORTEX_LEFT", base_meta_df.iloc[:74]),
+        ("RH", rh_gii_path, "CIFTI_STRUCTURE_CORTEX_RIGHT", base_meta_df.iloc[74:148]),
+    )
+    for hemi, gii_path, cifti_struct, hemi_df in hemi_specs:
+        gii_img = nib.load(str(gii_path))
+        if not isinstance(gii_img, nib.gifti.GiftiImage) or len(gii_img.darrays) < 1:
+            raise ValueError(f"Expected GiftiImage with >= 1 data array in {gii_path}, got {type(gii_img)}")
+
+        label_dict = gii_img.labeltable.get_labels_as_dict()
+        canon_to_key: dict[str, int] = {}
+        for key, raw_label in label_dict.items():
+            if int(key) <= 0:
+                continue
+            canon = _canonical_destrieux_name(str(raw_label))
+            if not canon or canon in ignored_canon or canon.endswith("medial_wall"):
+                continue
+            canon_to_key[canon] = int(key)
+
+        key_to_roi: dict[int, int] = {}
+        missing_rois: list[str] = []
+        for row in hemi_df.itertuples(index=False):
+            roi_idx = int(row.roi_index)
+            fs_name = str(getattr(row, "fs_struct_name", "") or "").strip()
+            roi_name = str(row.roi_name).strip()
+            matched_key = None
+            for candidate in (fs_name, roi_name):
+                if not candidate:
+                    continue
+                canon = _canonical_destrieux_name(candidate)
+                if canon in canon_to_key:
+                    matched_key = canon_to_key[canon]
+                    break
+            if matched_key is None:
+                missing_rois.append(f"{roi_idx}:{roi_name}")
+                continue
+            if matched_key in key_to_roi:
+                raise ValueError(
+                    f"Duplicate GIFTI label key {matched_key} in {gii_path.name} matched to '{roi_name}'."
+                )
+            key_to_roi[matched_key] = roi_idx
+
+        if missing_rois:
+            raise ValueError(
+                f"Failed to match {len(missing_rois)} {hemi} Destrieux ROI(s) in {gii_path.name}: "
+                f"{missing_rois[:5]}. Sample GIFTI labels: {list(label_dict.items())[:8]}"
+            )
+
+        raw_verts = np.rint(np.asarray(gii_img.darrays[0].data)).astype(np.int32).ravel()
+        max_key = max([0, *key_to_roi.keys(), int(raw_verts.max())])
+        key_lut = np.zeros(max_key + 1, dtype=np.int32)
+        for k, roi_idx in key_to_roi.items():
+            key_lut[k] = roi_idx
+
+        clipped = np.clip(raw_verts, 0, key_lut.size - 1)
+        vert_lut = np.where((raw_verts > 0) & (raw_verts < key_lut.size), key_lut[clipped], 0).astype(
+            np.int32, copy=False
+        )
+        cortex_vertex_to_roi[cifti_struct] = vert_lut
+        valid_mapped = vert_lut[vert_lut > 0]
+        if valid_mapped.size > 0:
+            cortical_template_counts += np.bincount(valid_mapped, minlength=149)[1:149].astype(np.int32)
+
+    zero_rois = np.flatnonzero(cortical_template_counts == 0) + 1
+    if zero_rois.size > 0:
+        raise ValueError(
+            f"Destrieux fsLR-32k GIFTI labels assign 0 vertices to cortical ROIs: {zero_rois.tolist()[:10]}"
+        )
+
+    return {
+        "lh_gii_path": lh_gii_path,
+        "rh_gii_path": rh_gii_path,
+        "cortex_vertex_to_roi": cortex_vertex_to_roi,
+        "subcort_struct_to_roi": subcort_struct_to_roi,
+        "cortical_template_counts": cortical_template_counts,
+        "n_cortical": 148,
+    }
+
+
+def _load_cifti_safe(path: Path) -> nib.cifti2.Cifti2Image:
+    """Load a CIFTI-2 image, tolerating legacy negative/invalid NIfTI-2 pixdim zooms."""
+    try:
+        img = nib.load(str(path))
+        if not isinstance(img, nib.cifti2.Cifti2Image):
+            raise ValueError(f"Expected Cifti2Image from {path}, got {type(img)}")
+        return img
+    except nib.spatialimages.HeaderDataError:
+        from nibabel.cifti2.cifti2 import reshape_dataobj
+        from nibabel.cifti2.parse_cifti2 import Cifti2Extension, _Cifti2AsNiftiImage
+
+        file_map = nib.cifti2.Cifti2Image.make_file_map({"image": str(path)})
+        nifti_img = _Cifti2AsNiftiImage.from_file_map(file_map)
+        cifti_header = None
+        for item in nifti_img.header.extensions:
+            if isinstance(item, Cifti2Extension):
+                cifti_header = item.get_content()
+                break
+        if cifti_header is None:
+            raise ValueError(f"NIfTI-2 header in {path} does not contain a CIFTI-2 extension.")
+        dataobj = nifti_img.dataobj
+        return nib.cifti2.Cifti2Image(
+            reshape_dataobj(dataobj, dataobj.shape[4:]),
+            header=cifti_header,
+            nifti_header=None,
+            file_map=file_map,
+        )
+
+
 def _build_cifti_schaefer200_dlabel_lut(
     dlabel_path: Path,
     base_meta_df: pd.DataFrame,
@@ -156,7 +340,7 @@ def _build_cifti_schaefer200_dlabel_lut(
     if not dlabel_path.exists():
         raise FileNotFoundError(f"CIFTI Schaefer dlabel file not found: {dlabel_path}")
 
-    dlabel_img = nib.load(str(dlabel_path))
+    dlabel_img = _load_cifti_safe(dlabel_path)
     label_axis = dlabel_img.header.get_axis(0)
     bm_axis = dlabel_img.header.get_axis(1)
     if not isinstance(label_axis, nib.cifti2.LabelAxis):
@@ -191,21 +375,7 @@ def _build_cifti_schaefer200_dlabel_lut(
             raise ValueError(f"Duplicate dlabel key {label_key} mapped to '{roi_name}'.")
         key_to_roi[label_key] = roi_idx
 
-    # Validate subcortical ordering in rows 200..213 matches CIFTI_SUBCORTICAL_ORDER
-    if len(base_meta_df) != 214:
-        raise ValueError(f"Expected 214 ROIs in schaefer200_subcort14 metadata, got {len(base_meta_df)}")
-    subcort_rows = base_meta_df.iloc[200:]
-    subcort_struct_to_roi: dict[str, int] = {}
-    for offset, (cifti_struct, expected_roi_name) in enumerate(CIFTI_SUBCORTICAL_ORDER):
-        row = subcort_rows.iloc[offset]
-        actual_name = str(row["roi_name"]).strip()
-        actual_idx = int(row["roi_index"])
-        if actual_name != expected_roi_name or actual_idx != 201 + offset:
-            raise ValueError(
-                f"Subcortical metadata mismatch at row {200 + offset}: "
-                f"expected ({201 + offset}, {expected_roi_name}), got ({actual_idx}, {actual_name})."
-            )
-        subcort_struct_to_roi[cifti_struct] = actual_idx
+    subcort_struct_to_roi = _validate_subcort_metadata_map(base_meta_df, n_cortical=200)
 
     dlabel_vec = np.rint(np.asarray(dlabel_img.dataobj)[0]).astype(np.int32)
     max_key = max([0, *key_to_roi.keys(), int(dlabel_vec.max())])
@@ -245,6 +415,7 @@ def _build_cifti_schaefer200_dlabel_lut(
         "cortex_vertex_to_roi": cortex_vertex_to_roi,
         "subcort_struct_to_roi": subcort_struct_to_roi,
         "cortical_template_counts": cortical_template_counts,
+        "n_cortical": 200,
     }
 
 
@@ -253,6 +424,8 @@ def prepare_target_resources(
     atlas_cache_dir: Path,
     output_root: Path,
     cifti_dlabel_override: Path | None = None,
+    destrieux_cifti_lh_override: Path | None = None,
+    destrieux_cifti_rh_override: Path | None = None,
     write_metadata: bool = True,
 ) -> dict[str, dict[str, Any]]:
     """Prepare and cache MNI/CIFTI atlas artifacts and write per-target ROI metadata TSVs."""
@@ -299,13 +472,10 @@ def prepare_target_resources(
             if cifti_dlabel_override is not None:
                 dlabel_path = cifti_dlabel_override
             else:
-                raw_dir = atlas_cache_dir / "cbig_schaefer_raw"
-                raw_dir.mkdir(parents=True, exist_ok=True)
-                dlabel_path = raw_dir / "Schaefer2018_200Parcels_7Networks_order.dlabel.nii"
-                if not dlabel_path.exists():
-                    tmp_dl = raw_dir / f".tmp.{os.getpid()}.dlabel.nii"
-                    urllib.request.urlretrieve(CBIG_SCHAEFER200_FSLR32K_DLABEL_URL, tmp_dl)
-                    os.replace(tmp_dl, dlabel_path)
+                dlabel_path = _download_if_missing(
+                    CBIG_SCHAEFER200_FSLR32K_DLABEL_URL,
+                    atlas_cache_dir / "cbig_schaefer_raw" / "Schaefer2018_200Parcels_7Networks_order.dlabel.nii",
+                )
 
             cifti_lut = _build_cifti_schaefer200_dlabel_lut(dlabel_path, base_meta_df)
             meta_to_save = base_meta_df.copy()
@@ -329,6 +499,59 @@ def prepare_target_resources(
                 "cortex_vertex_to_roi": cifti_lut["cortex_vertex_to_roi"],
                 "subcort_struct_to_roi": cifti_lut["subcort_struct_to_roi"],
                 "cortical_template_counts": cifti_lut["cortical_template_counts"],
+                "n_cortical": int(cifti_lut["n_cortical"]),
+                "meta_df": meta_to_save,
+                "n_rois": int(len(meta_to_save)),
+                "roi_names": np.asarray(meta_to_save["roi_name"].astype(str).tolist(), dtype=str),
+                "roi_index": meta_to_save["roi_index"].to_numpy(dtype=np.int32),
+            }
+        elif target == "destrieux148_subcort14_cifti":
+            # Reuse destrieux148_subcort14_roi_metadata.tsv for exact 162-ROI alignment with MNI
+            _atlas_nii, _meta_tsv, base_meta_df = mod09.build_or_load_combined_atlas(
+                "destrieux148_subcort14", atlas_cache_dir
+            )
+            raw_dir = atlas_cache_dir / "fslr32k_destrieux_raw"
+            lh_gii_path = (
+                destrieux_cifti_lh_override
+                if destrieux_cifti_lh_override is not None
+                else _download_if_missing(
+                    DIEDRICHSEN_DESTRIEUX_FSLR32K_L_URL,
+                    raw_dir / "Dextrieux.32k.L.label.gii",
+                )
+            )
+            rh_gii_path = (
+                destrieux_cifti_rh_override
+                if destrieux_cifti_rh_override is not None
+                else _download_if_missing(
+                    DIEDRICHSEN_DESTRIEUX_FSLR32K_R_URL,
+                    raw_dir / "Dextrieux.32k.R.label.gii",
+                )
+            )
+
+            cifti_lut = _build_cifti_destrieux148_gii_lut(lh_gii_path, rh_gii_path, base_meta_df)
+            meta_to_save = base_meta_df.copy()
+            meta_to_save["space_type"] = "cifti_fslr_91k"
+            cifti_struct_col = [""] * 148 + [struct for struct, _ in CIFTI_SUBCORTICAL_ORDER]
+            meta_to_save["cifti_structure"] = cifti_struct_col
+            unit_counts = np.full(len(meta_to_save), np.nan, dtype=np.float64)
+            unit_counts[:148] = cifti_lut["cortical_template_counts"].astype(np.float64)
+            meta_to_save["gii_vertex_count"] = [
+                int(c) if i < 148 else np.nan for i, c in enumerate(unit_counts)
+            ]
+            if write_metadata:
+                tmp_meta = target_out_dir / f".roi_metadata.{os.getpid()}.tmp.tsv"
+                meta_to_save.to_csv(tmp_meta, sep="\t", index=False)
+                os.replace(tmp_meta, target_out_dir / "roi_metadata.tsv")
+
+            resources[target] = {
+                "target_name": target,
+                "space_type": "cifti_fslr_91k",
+                "lh_gii_path": lh_gii_path,
+                "rh_gii_path": rh_gii_path,
+                "cortex_vertex_to_roi": cifti_lut["cortex_vertex_to_roi"],
+                "subcort_struct_to_roi": cifti_lut["subcort_struct_to_roi"],
+                "cortical_template_counts": cifti_lut["cortical_template_counts"],
+                "n_cortical": int(cifti_lut["n_cortical"]),
                 "meta_df": meta_to_save,
                 "n_rois": int(len(meta_to_save)),
                 "roi_names": np.asarray(meta_to_save["roi_name"].astype(str).tolist(), dtype=str),
@@ -594,13 +817,13 @@ def extract_mni_targets_single_pass(
     return results
 
 
-def extract_cifti_target(
+def extract_cifti_targets_single_pass(
     dtseries_nii: Path,
     bold_json: Path | None,
-    cifti_res: dict[str, Any],
-) -> dict[str, Any]:
-    """Extract raw 214-ROI mean BOLD time series from a CIFTI-2 fsLR-91k dtseries.nii file."""
-    dt_img = nib.load(str(dtseries_nii))
+    cifti_targets: list[dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """Extract raw ROI mean BOLD time series for 1+ CIFTI targets in a single dtseries read."""
+    dt_img = _load_cifti_safe(dtseries_nii)
     if dt_img.ndim != 2:
         raise ValueError(f"Expected 2D CIFTI dtseries image, got shape {dt_img.shape}.")
     n_vols, n_gray = (int(dt_img.shape[0]), int(dt_img.shape[1]))
@@ -610,84 +833,107 @@ def extract_cifti_target(
     if not isinstance(bm_axis, nib.cifti2.BrainModelAxis):
         raise ValueError(f"Expected BrainModelAxis on axis 1 of {dtseries_nii}, got {type(bm_axis)}")
 
-    n_rois = int(cifti_res["n_rois"])
-    cortex_lut: dict[str, np.ndarray] = cifti_res["cortex_vertex_to_roi"]
-    subcort_map: dict[str, int] = cifti_res["subcort_struct_to_roi"]
-    template_counts = np.zeros(n_rois, dtype=np.int32)
-    template_counts[:200] = cifti_res["cortical_template_counts"].astype(np.int32)
-
-    gray_roi_ids = np.zeros(n_gray, dtype=np.int32)
-    for struct_name, sl, model in bm_axis.iter_structures():
-        if struct_name in cortex_lut:
-            vert_lut = cortex_lut[struct_name]
-            verts = np.asarray(model.vertex, dtype=np.int64)
-            if verts.size > 0 and (int(verts.max()) >= vert_lut.size or int(verts.min()) < 0):
-                raise ValueError(
-                    f"Vertex IDs in {dtseries_nii.name} ({struct_name}) exceed dlabel vertex count {vert_lut.size}."
-                )
-            gray_roi_ids[sl] = vert_lut[verts]
-        elif struct_name in subcort_map:
-            roi_idx = subcort_map[struct_name]
-            gray_roi_ids[sl] = roi_idx
-            count_in_struct = int((sl.stop if sl.stop is not None else n_gray) - (sl.start or 0))
-            template_counts[roi_idx - 1] += count_in_struct
-
     ts_mat = np.asarray(dt_img.dataobj, dtype=np.float32)
     if ts_mat.shape != (n_vols, n_gray):
         raise ValueError(f"Loaded CIFTI data shape {ts_mat.shape} != header shape {(n_vols, n_gray)}.")
 
-    active_gray = np.flatnonzero(gray_roi_ids > 0)
-    if active_gray.size == 0:
-        raise ValueError(f"No cortical or target subcortical grayordinates matched in {dtseries_nii.name}.")
+    struct_slices = list(bm_axis.iter_structures())
+    results: dict[str, dict[str, Any]] = {}
 
-    active_ts = ts_mat[:, active_gray]
-    finite_mask = np.all(np.isfinite(active_ts), axis=0)
-    n_dropped_nan_units = int(np.sum(~finite_mask))
+    for cifti_res in cifti_targets:
+        tname = str(cifti_res["target_name"])
+        n_rois = int(cifti_res["n_rois"])
+        n_cortical = int(cifti_res["n_cortical"])
+        cortex_lut: dict[str, np.ndarray] = cifti_res["cortex_vertex_to_roi"]
+        subcort_map: dict[str, int] = cifti_res["subcort_struct_to_roi"]
+        template_counts = np.zeros(n_rois, dtype=np.int32)
+        template_counts[:n_cortical] = cifti_res["cortical_template_counts"].astype(np.int32)
 
-    # Also drop completely constant/dead grayordinates (std <= 1e-8) computed safely on finite columns
-    nonzero_var_mask = np.zeros(active_gray.size, dtype=bool)
-    if np.any(finite_mask):
-        finite_cols = active_ts[:, finite_mask]
-        col_std = np.std(finite_cols, axis=0)
-        nonzero_var_mask[finite_mask] = col_std > 1e-8
+        gray_roi_ids = np.zeros(n_gray, dtype=np.int32)
+        for struct_name, sl, model in struct_slices:
+            if struct_name in cortex_lut:
+                vert_lut = cortex_lut[struct_name]
+                verts = np.asarray(model.vertex, dtype=np.int64)
+                if verts.size > 0 and (int(verts.max()) >= vert_lut.size or int(verts.min()) < 0):
+                    raise ValueError(
+                        f"Vertex IDs in {dtseries_nii.name} ({struct_name}) exceed atlas vertex count {vert_lut.size}."
+                    )
+                gray_roi_ids[sl] = vert_lut[verts]
+            elif struct_name in subcort_map:
+                roi_idx = subcort_map[struct_name]
+                gray_roi_ids[sl] = roi_idx
+                count_in_struct = int((sl.stop if sl.stop is not None else n_gray) - (sl.start or 0))
+                template_counts[roi_idx - 1] += count_in_struct
 
-    usable_mask = finite_mask & nonzero_var_mask
-    usable_gray = active_gray[usable_mask]
-    usable_rois = gray_roi_ids[usable_gray]
+        active_gray = np.flatnonzero(gray_roi_ids > 0)
+        if active_gray.size == 0:
+            raise ValueError(
+                f"No cortical or target subcortical grayordinates matched for {tname} in {dtseries_nii.name}."
+            )
 
-    ts_out = np.zeros((n_vols, n_rois), dtype=np.float32)
-    roi_unit_counts = np.zeros(n_rois, dtype=np.int32)
-    roi_valid = np.zeros(n_rois, dtype=bool)
+        active_ts = ts_mat[:, active_gray]
+        finite_mask = np.all(np.isfinite(active_ts), axis=0)
+        n_dropped_nan_units = int(np.sum(~finite_mask))
 
-    if usable_gray.size > 0:
-        roi_unit_counts = np.bincount(usable_rois, minlength=n_rois + 1)[1 : n_rois + 1].astype(np.int32)
-        order = np.argsort(usable_rois, kind="mergesort")
-        sorted_gray = usable_gray[order]
-        sorted_rois = usable_rois[order]
-        split_pts = np.flatnonzero(np.diff(sorted_rois)) + 1
-        groups_gray = np.split(sorted_gray, split_pts)
-        groups_roi = [int(sorted_rois[0])] + [int(sorted_rois[idx]) for idx in split_pts]
+        # Also drop completely constant/dead grayordinates (std <= 1e-8) computed safely on finite columns
+        nonzero_var_mask = np.zeros(active_gray.size, dtype=bool)
+        if np.any(finite_mask):
+            finite_cols = active_ts[:, finite_mask]
+            col_std = np.std(finite_cols, axis=0)
+            nonzero_var_mask[finite_mask] = col_std > 1e-8
 
-        for roi_idx, g_idx in zip(groups_roi, groups_gray):
-            roi_mean = np.mean(ts_mat[:, g_idx], axis=1, dtype=np.float64)
-            if np.all(np.isfinite(roi_mean)) and float(np.std(roi_mean)) > 1e-8:
-                ts_out[:, roi_idx - 1] = roi_mean.astype(np.float32)
-                roi_valid[roi_idx - 1] = True
+        usable_mask = finite_mask & nonzero_var_mask
+        usable_gray = active_gray[usable_mask]
+        usable_rois = gray_roi_ids[usable_gray]
 
-    roi_coverage = (
-        roi_unit_counts.astype(np.float32) / np.maximum(template_counts.astype(np.float32), 1.0)
-    ).astype(np.float32)
+        ts_out = np.zeros((n_vols, n_rois), dtype=np.float32)
+        roi_unit_counts = np.zeros(n_rois, dtype=np.int32)
+        roi_valid = np.zeros(n_rois, dtype=bool)
 
-    return {
-        "ts_raw": ts_out,
-        "roi_valid": roi_valid,
-        "roi_unit_counts": roi_unit_counts,
-        "roi_coverage": roi_coverage,
-        "tr_seconds": float(tr_s),
-        "n_timepoints": int(n_vols),
-        "n_dropped_nan_units": n_dropped_nan_units,
-        "source_file": str(dtseries_nii),
-    }
+        if usable_gray.size > 0:
+            roi_unit_counts = np.bincount(usable_rois, minlength=n_rois + 1)[1 : n_rois + 1].astype(np.int32)
+            order = np.argsort(usable_rois, kind="mergesort")
+            sorted_gray = usable_gray[order]
+            sorted_rois = usable_rois[order]
+            split_pts = np.flatnonzero(np.diff(sorted_rois)) + 1
+            groups_gray = np.split(sorted_gray, split_pts)
+            groups_roi = [int(sorted_rois[0])] + [int(sorted_rois[idx]) for idx in split_pts]
+
+            for roi_idx, g_idx in zip(groups_roi, groups_gray):
+                roi_mean = np.mean(ts_mat[:, g_idx], axis=1, dtype=np.float64)
+                if np.all(np.isfinite(roi_mean)) and float(np.std(roi_mean)) > 1e-8:
+                    ts_out[:, roi_idx - 1] = roi_mean.astype(np.float32)
+                    roi_valid[roi_idx - 1] = True
+
+        roi_coverage = (
+            roi_unit_counts.astype(np.float32) / np.maximum(template_counts.astype(np.float32), 1.0)
+        ).astype(np.float32)
+
+        results[tname] = {
+            "ts_raw": ts_out,
+            "roi_valid": roi_valid,
+            "roi_unit_counts": roi_unit_counts,
+            "roi_coverage": roi_coverage,
+            "tr_seconds": float(tr_s),
+            "n_timepoints": int(n_vols),
+            "n_dropped_nan_units": n_dropped_nan_units,
+            "source_file": str(dtseries_nii),
+        }
+
+    return results
+
+
+def extract_cifti_target(
+    dtseries_nii: Path,
+    bold_json: Path | None,
+    cifti_res: dict[str, Any],
+) -> dict[str, Any]:
+    """Extract raw ROI mean BOLD time series for a single CIFTI target."""
+    return extract_cifti_targets_single_pass(
+        dtseries_nii=dtseries_nii,
+        bold_json=bold_json,
+        cifti_targets=[cifti_res],
+    )[str(cifti_res["target_name"])]
 
 
 def _save_target_npz(
@@ -775,6 +1021,16 @@ def _init_worker(ctx_config: dict[str, Any]) -> None:
         cifti_dlabel_override=(
             Path(ctx_config["cifti_dlabel_override"])
             if ctx_config.get("cifti_dlabel_override")
+            else None
+        ),
+        destrieux_cifti_lh_override=(
+            Path(ctx_config["destrieux_cifti_lh_override"])
+            if ctx_config.get("destrieux_cifti_lh_override")
+            else None
+        ),
+        destrieux_cifti_rh_override=(
+            Path(ctx_config["destrieux_cifti_rh_override"])
+            if ctx_config.get("destrieux_cifti_rh_override")
             else None
         ),
         write_metadata=False,
@@ -941,15 +1197,16 @@ def _process_one_session(session: tuple[str, str]) -> list[dict[str, Any]]:
                     )
                 )
         else:
-            for res in pending_cifti:
-                tname = res["target_name"]
-                try:
-                    assert cifti_inputs["dtseries_nii"] is not None
-                    ext = extract_cifti_target(
-                        dtseries_nii=cifti_inputs["dtseries_nii"],
-                        bold_json=cifti_inputs["bold_json"],
-                        cifti_res=res,
-                    )
+            try:
+                assert cifti_inputs["dtseries_nii"] is not None
+                extracted_map = extract_cifti_targets_single_pass(
+                    dtseries_nii=cifti_inputs["dtseries_nii"],
+                    bold_json=cifti_inputs["bold_json"],
+                    cifti_targets=pending_cifti,
+                )
+                for res in pending_cifti:
+                    tname = res["target_name"]
+                    ext = extracted_map[tname]
                     saved_npz = _save_target_npz(
                         output_dir=output_root / tname,
                         session_tag=session_tag,
@@ -976,16 +1233,18 @@ def _process_one_session(session: tuple[str, str]) -> list[dict[str, Any]]:
                             n_dropped_nan_units=int(ext["n_dropped_nan_units"]),
                         )
                     )
-                except Exception as exc:
+            except Exception as exc:
+                err_txt = f"{type(exc).__name__}: {exc}"
+                for res in pending_cifti:
                     rows.append(
                         _make_manifest_row(
                             sub_id=sub_id,
                             ses_id=ses_id,
-                            target_name=tname,
+                            target_name=res["target_name"],
                             status="failed",
                             n_rois=int(res["n_rois"]),
                             source_file=str(cifti_inputs.get("dtseries_nii") or ""),
-                            error_message=f"{type(exc).__name__}: {exc}",
+                            error_message=err_txt,
                         )
                     )
 
@@ -1080,6 +1339,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Optional explicit path to Schaefer2018_200Parcels_7Networks_order.dlabel.nii.",
     )
     parser.add_argument(
+        "--destrieux-cifti-lh-label-gii",
+        type=Path,
+        default=None,
+        help="Optional explicit path to fsLR-32k left-hemisphere Destrieux .label.gii.",
+    )
+    parser.add_argument(
+        "--destrieux-cifti-rh-label-gii",
+        type=Path,
+        default=None,
+        help="Optional explicit path to fsLR-32k right-hemisphere Destrieux .label.gii.",
+    )
+    parser.add_argument(
         "--workers",
         type=int,
         default=min(16, os.cpu_count() or 1),
@@ -1142,6 +1413,8 @@ def main(argv: list[str] | None = None) -> int:
         atlas_cache_dir=args.atlas_cache_dir,
         output_root=args.output_root,
         cifti_dlabel_override=args.cifti_dlabel_path,
+        destrieux_cifti_lh_override=args.destrieux_cifti_lh_label_gii,
+        destrieux_cifti_rh_override=args.destrieux_cifti_rh_label_gii,
     )
     for tname, res in resources.items():
         print(f"Prepared atlas [{tname}]: {res['n_rois']} ROIs ({res['space_type']})")
@@ -1166,6 +1439,12 @@ def main(argv: list[str] | None = None) -> int:
         "output_root": str(args.output_root),
         "atlas_cache_dir": str(args.atlas_cache_dir),
         "cifti_dlabel_override": str(args.cifti_dlabel_path) if args.cifti_dlabel_path else None,
+        "destrieux_cifti_lh_override": (
+            str(args.destrieux_cifti_lh_label_gii) if args.destrieux_cifti_lh_label_gii else None
+        ),
+        "destrieux_cifti_rh_override": (
+            str(args.destrieux_cifti_rh_label_gii) if args.destrieux_cifti_rh_label_gii else None
+        ),
         "targets": targets,
         "overwrite": bool(args.overwrite),
         "chunk_size": int(args.chunk_size),
