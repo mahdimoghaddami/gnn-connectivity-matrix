@@ -23,13 +23,17 @@ Per-session outputs (`<output-dir>/`, default `extracted_freesurfer_stats/schaef
 1. `<session_tag>.npz`:
    - `node_features` [214, 16] float32 — GNN-ready structural node feature matrix
      aligned row-for-row with `extracted_fc_matrices/schaefer200_subcort14/<session_tag>.npz`
+     (volume and area columns normalized by `sbtiv_first_visit_mm3` by default;
+     supports `--rebuild-npz-from-stats` for pure-Python local re-assembly)
    - `cortical_features` [200, 12] float32 — NumVert, SurfArea, GrayVol, ThickAvg,
      ThickStd, MeanCurv, GausCurv, FoldInd, CurvInd, WGPctMean, WGPctStd, WGPctSNR
    - `subcortical_features` [14, 7] float32 — NVoxels, Volume_mm3, normMean,
      normStdDev, normMin, normMax, normRange from `aseg.stats`
    - `roi_names` [214], `valid_roi_mask` [214], `node_feature_names` [16],
+     `sbtiv_mm3`, `sbtiv_first_visit_mm3`, `icv_norm_mm3`, `icv_norm_source`,
      `etiv_mm3`, `euler_number`, `lh_euler_number`, `rh_euler_number`,
-     `lh_surface_holes`, `rh_surface_holes`, `ventricle_norm_etiv`, etc.
+     `lh_surface_holes`, `rh_surface_holes`, `ventricle_norm_sbtiv`,
+     `ventricle_norm_sbtiv_first_visit`, `ventricle_norm_etiv`, etc.
 2. `stats/<session_tag>/{lh,rh}.Schaefer2018_200Parcels_7Networks_order.stats`
    (and `.w-g.pct.stats`), also synced into `extracted_freesurfer_stats/<session_tag>/stats/`
    when that directory exists.
@@ -100,6 +104,7 @@ DEFAULT_FREESURFER_DIR = Path("/scratch/users/moghaddami/fmriprep-output/freesur
 DEFAULT_SIF_IMAGE = Path("/scratch/users/moghaddami/fmriprep-output/fmriprep-25.2.7.sif")
 DEFAULT_FS_LICENSE = DEFAULT_REPO_DIR / "freesurfer_license.txt"
 DEFAULT_STATS_BACKUP_DIR = DEFAULT_REPO_DIR / "extracted_freesurfer_stats"
+DEFAULT_SBTIV_DIR = DEFAULT_STATS_BACKUP_DIR / "samseg_sbtiv"
 DEFAULT_OUTPUT_ROOT = DEFAULT_REPO_DIR / "extracted_freesurfer_stats"
 DEFAULT_ATLAS_CACHE_DIR = DEFAULT_REPO_DIR / "data" / "atlases"
 
@@ -211,10 +216,10 @@ SUBCORTICAL_FEATURE_NAMES: tuple[str, ...] = (
 
 NODE_FEATURE_NAMES: tuple[str, ...] = (
     "gray_vol_mm3",
-    "gray_vol_norm_etiv",
+    "gray_vol_norm_sbtiv",
     "surf_area_mm2",
-    "surf_area_norm_etiv",
-    "surf_area_norm_etiv23",
+    "surf_area_norm_sbtiv",
+    "surf_area_norm_sbtiv23",
     "thick_avg_mm",
     "thick_std_mm",
     "mean_curv",
@@ -227,6 +232,22 @@ NODE_FEATURE_NAMES: tuple[str, ...] = (
     "aseg_norm_std",
     "is_subcortical",
 )
+
+
+def _node_feature_names_for_icv(icv_source: str) -> tuple[str, ...]:
+    """Return node feature names matching the active ICV normalizer."""
+    if icv_source == "etiv":
+        return (
+            "gray_vol_mm3",
+            "gray_vol_norm_etiv",
+            "surf_area_mm2",
+            "surf_area_norm_etiv",
+            "surf_area_norm_etiv23",
+            *NODE_FEATURE_NAMES[5:],
+        )
+    if icv_source in ("sbtiv_first_visit", "sbtiv"):
+        return NODE_FEATURE_NAMES
+    raise ValueError(f"Unsupported ICV source: {icv_source!r}")
 
 IGNORED_PARCEL_NAMES: frozenset[str] = frozenset(
     {
@@ -1055,6 +1076,74 @@ def parse_aseg_stats_file(aseg_path: Path) -> tuple[dict[str, float], dict[str, 
     return measures, structures
 
 
+def parse_sbtiv_stats_file(sbtiv_path: Path) -> float:
+    """
+    Parse SAMSEG `sbtiv.stats` (`# Measure Intra-Cranial, <val>, mm^3`).
+    Handles both 3-part and 5-part `# Measure` lines.
+    """
+    with sbtiv_path.open("r", encoding="utf-8", errors="replace") as f:
+        for raw_line in f:
+            line = raw_line.strip()
+            if line.startswith("# Measure ") and "Intra-Cranial" in line:
+                parts = [p.strip() for p in line[len("# Measure ") :].split(",")]
+                token = parts[1] if len(parts) == 3 else (parts[3] if len(parts) >= 4 else "")
+                val = _safe_float(token, default=np.nan)
+                if math.isfinite(val) and val > 0.0:
+                    return val
+    raise ValueError(f"Valid Intra-Cranial sbTIV measure not found in {sbtiv_path}")
+
+
+def _find_sbtiv_stats_file(
+    session_tag: str,
+    sbtiv_dir: Path | None,
+    stats_backup_dir: Path | None,
+) -> Path | None:
+    """Locate `<session_tag>` `sbtiv.stats` across SAMSEG output and backup directories."""
+    candidates: list[Path] = []
+    if sbtiv_dir is not None:
+        candidates.append(sbtiv_dir / "stats" / session_tag / "sbtiv.stats")
+        candidates.append(sbtiv_dir / session_tag / "sbtiv.stats")
+    if stats_backup_dir is not None:
+        candidates.append(stats_backup_dir / session_tag / "stats" / "sbtiv.stats")
+    for path in candidates:
+        if path.is_file() and path.stat().st_size > 0:
+            return path
+    return None
+
+
+def precompute_subject_first_sbtiv(
+    all_sessions: list[tuple[str, str]],
+    sbtiv_dir: Path | None,
+    stats_backup_dir: Path | None,
+) -> dict[str, float]:
+    """
+    Compute each participant's chronological earliest completed visit `sbTIV` (in mm^3).
+    When `stats_backup_dir` contains backed-up `aseg.stats` directories, sessions missing
+    `aseg.stats` are excluded so incomplete runs cannot become visit 1.
+    """
+    has_aseg_backups = stats_backup_dir is not None and any(
+        (stats_backup_dir / f"sub-{sub}_ses-{ses}" / "stats" / "aseg.stats").is_file()
+        for sub, ses in all_sessions
+    )
+    first_sbtiv: dict[str, float] = {}
+    for sub_id, ses_id in sorted(all_sessions, key=lambda pair: (pair[0], pair[1])):
+        if sub_id in first_sbtiv:
+            continue
+        session_tag = f"sub-{sub_id}_ses-{ses_id}"
+        if has_aseg_backups and stats_backup_dir is not None:
+            aseg_p = stats_backup_dir / session_tag / "stats" / "aseg.stats"
+            if not aseg_p.is_file() or aseg_p.stat().st_size == 0:
+                continue
+        sbtiv_path = _find_sbtiv_stats_file(session_tag, sbtiv_dir, stats_backup_dir)
+        if sbtiv_path is None:
+            continue
+        try:
+            first_sbtiv[sub_id] = parse_sbtiv_stats_file(sbtiv_path)
+        except ValueError:
+            continue
+    return first_sbtiv
+
+
 def _lookup_cortical_parcel(
     hemi_parcels: dict[str, np.ndarray],
     fs_struct_name: str,
@@ -1075,6 +1164,9 @@ def assemble_session_features(
     aseg_stats_path: Path,
     lh_wg_path: Path | None = None,
     rh_wg_path: Path | None = None,
+    sbtiv_mm3: float | None = None,
+    sbtiv_first_visit_mm3: float | None = None,
+    icv_source: str = "sbtiv_first_visit",
 ) -> dict[str, Any]:
     """
     Align LH/RH cortical stats + optional w-g.pct stats + aseg.stats onto the exact
@@ -1093,7 +1185,29 @@ def assemble_session_features(
     )
     if not math.isfinite(etiv_mm3) or etiv_mm3 <= 0.0:
         raise ValueError(f"Invalid or missing eTIV in {aseg_stats_path}: {etiv_mm3}")
-    etiv_area_scale = etiv_mm3 ** (2.0 / 3.0)
+
+    sbtiv_val = float(sbtiv_mm3) if sbtiv_mm3 is not None else np.nan
+    sbtiv_first_val = float(sbtiv_first_visit_mm3) if sbtiv_first_visit_mm3 is not None else np.nan
+
+    if icv_source == "sbtiv_first_visit":
+        if not math.isfinite(sbtiv_first_val) or sbtiv_first_val <= 0.0:
+            raise ValueError(
+                f"icv_source='sbtiv_first_visit' requested, but valid sbtiv_first_visit_mm3 is missing ({sbtiv_first_val})."
+            )
+        icv_norm_mm3 = sbtiv_first_val
+    elif icv_source == "sbtiv":
+        if not math.isfinite(sbtiv_val) or sbtiv_val <= 0.0:
+            raise ValueError(
+                f"icv_source='sbtiv' requested, but valid sbtiv_mm3 is missing ({sbtiv_val})."
+            )
+        icv_norm_mm3 = sbtiv_val
+    elif icv_source == "etiv":
+        icv_norm_mm3 = etiv_mm3
+    else:
+        raise ValueError(f"Unsupported icv_source: {icv_source!r}")
+
+    icv_area_scale = icv_norm_mm3 ** (2.0 / 3.0)
+    node_feature_names = _node_feature_names_for_icv(icv_source)
 
     lh_holes = int(round(aseg_meas.get("lhSurfaceHoles", 0.0)))
     rh_holes = int(round(aseg_meas.get("rhSurfaceHoles", 0.0)))
@@ -1152,10 +1266,10 @@ def assemble_session_features(
                 node_features[node_idx, :] = np.array(
                     [
                         gray_vol,
-                        gray_vol / etiv_mm3,
+                        gray_vol / icv_norm_mm3,
                         surf_area,
-                        surf_area / etiv_mm3,
-                        surf_area / etiv_area_scale,
+                        surf_area / icv_norm_mm3,
+                        surf_area / icv_area_scale,
                         float(aparc_vec[3]),  # ThickAvg
                         float(aparc_vec[4]),  # ThickStd
                         float(aparc_vec[5]),  # MeanCurv
@@ -1189,7 +1303,7 @@ def assemble_session_features(
             node_features[node_idx, :] = np.array(
                 [
                     vol_mm3,
-                    vol_mm3 / etiv_mm3,
+                    vol_mm3 / icv_norm_mm3,
                     0.0,
                     0.0,
                     0.0,
@@ -1211,9 +1325,20 @@ def assemble_session_features(
 
     ventricle_vol = float(aseg_meas.get("VentricleChoroidVol", np.nan))
     ventricle_norm_etiv = float(ventricle_vol / etiv_mm3) if math.isfinite(ventricle_vol) else np.nan
+    ventricle_norm_sbtiv = (
+        float(ventricle_vol / sbtiv_val)
+        if (math.isfinite(ventricle_vol) and math.isfinite(sbtiv_val) and sbtiv_val > 0.0)
+        else np.nan
+    )
+    ventricle_norm_sbtiv_first_visit = (
+        float(ventricle_vol / sbtiv_first_val)
+        if (math.isfinite(ventricle_vol) and math.isfinite(sbtiv_first_val) and sbtiv_first_val > 0.0)
+        else np.nan
+    )
 
     return {
         "node_features": node_features,
+        "node_feature_names": node_feature_names,
         "cortical_features": cortical_features,
         "subcortical_features": subcortical_features,
         "valid_roi_mask": valid_roi_mask,
@@ -1221,6 +1346,10 @@ def assemble_session_features(
         "n_valid_rois": int(np.sum(valid_roi_mask)),
         "n_valid_cortical_rois": n_valid_cort,
         "n_valid_subcortical_rois": n_valid_sub,
+        "sbtiv_mm3": sbtiv_val,
+        "sbtiv_first_visit_mm3": sbtiv_first_val,
+        "icv_norm_mm3": icv_norm_mm3,
+        "icv_norm_source": icv_source,
         "etiv_mm3": etiv_mm3,
         "euler_number": euler_total,
         "lh_euler_number": lh_euler,
@@ -1232,6 +1361,8 @@ def assemble_session_features(
         "brainseg_not_vent_mm3": float(aseg_meas.get("BrainSegVolNotVent", np.nan)),
         "ventricle_choroid_vol_mm3": ventricle_vol,
         "ventricle_norm_etiv": ventricle_norm_etiv,
+        "ventricle_norm_sbtiv": ventricle_norm_sbtiv,
+        "ventricle_norm_sbtiv_first_visit": ventricle_norm_sbtiv_first_visit,
         "cortex_vol_mm3": float(aseg_meas.get("CortexVol", np.nan)),
         "cerebral_wm_vol_mm3": float(aseg_meas.get("CerebralWhiteMatterVol", np.nan)),
         "subcort_gray_vol_mm3": float(aseg_meas.get("SubCortGrayVol", np.nan)),
@@ -1284,6 +1415,9 @@ def _init_worker(
     family: str,
     freesurfer_dir: str,
     stats_backup_dir: str | None,
+    sbtiv_dir: str | None,
+    icv_source: str,
+    subject_first_sbtiv: dict[str, float],
     output_dir: str,
     annot_dir: str | None,
     sif_image: str,
@@ -1294,6 +1428,7 @@ def _init_worker(
     include_wg_pct: bool,
     sync_backup_stats: bool,
     overwrite: bool,
+    rebuild_npz_from_stats: bool,
 ) -> None:
     _WORKER_STATE.clear()
     _WORKER_STATE.update(
@@ -1305,6 +1440,9 @@ def _init_worker(
             "family": family,
             "freesurfer_dir": Path(freesurfer_dir),
             "stats_backup_dir": Path(stats_backup_dir) if stats_backup_dir else None,
+            "sbtiv_dir": Path(sbtiv_dir) if sbtiv_dir else None,
+            "icv_source": icv_source,
+            "subject_first_sbtiv": subject_first_sbtiv,
             "output_dir": Path(output_dir),
             "annot_dir": Path(annot_dir) if annot_dir else None,
             "sif_image": Path(sif_image),
@@ -1315,6 +1453,7 @@ def _init_worker(
             "include_wg_pct": include_wg_pct,
             "sync_backup_stats": sync_backup_stats,
             "overwrite": overwrite,
+            "rebuild_npz_from_stats": rebuild_npz_from_stats,
         }
     )
 
@@ -1327,7 +1466,10 @@ def process_single_session(sub_id: str, ses_id: str) -> dict[str, Any]:
     stats_stem: str = _WORKER_STATE["stats_stem"]
     family: str = _WORKER_STATE["family"]
     stats_backup_dir: Path | None = _WORKER_STATE["stats_backup_dir"]
+    sbtiv_dir: Path | None = _WORKER_STATE["sbtiv_dir"]
+    icv_source: str = _WORKER_STATE["icv_source"]
     overwrite: bool = _WORKER_STATE["overwrite"]
+    rebuild_npz_from_stats: bool = _WORKER_STATE["rebuild_npz_from_stats"]
 
     npz_path = output_dir / f"{session_tag}.npz"
     out_session_stats_dir = output_dir / "stats" / session_tag
@@ -1345,7 +1487,12 @@ def process_single_session(sub_id: str, ses_id: str) -> dict[str, Any]:
         "euler_number": np.nan,
         "lh_surface_holes": np.nan,
         "rh_surface_holes": np.nan,
+        "sbtiv_mm3": np.nan,
+        "sbtiv_first_visit_mm3": np.nan,
+        "icv_norm_source": icv_source,
         "etiv_mm3": np.nan,
+        "ventricle_norm_sbtiv": np.nan,
+        "ventricle_norm_sbtiv_first_visit": np.nan,
         "ventricle_norm_etiv": np.nan,
         "lh_mean_thickness_mm": np.nan,
         "rh_mean_thickness_mm": np.nan,
@@ -1354,32 +1501,53 @@ def process_single_session(sub_id: str, ses_id: str) -> dict[str, Any]:
         "error_message": "",
     }
 
-    if npz_path.exists() and not overwrite:
+    if npz_path.exists() and not overwrite and not rebuild_npz_from_stats:
         try:
             with np.load(npz_path, allow_pickle=False) as existing:
-                base_record.update(
-                    {
-                        "status": "skipped_existing",
-                        "n_valid_rois": int(np.sum(existing["valid_roi_mask"])),
-                        "n_valid_cortical_rois": int(existing["n_valid_cortical_rois"]),
-                        "n_valid_subcortical_rois": int(existing["n_valid_subcortical_rois"]),
-                        "wg_pct_available": bool(existing["wg_pct_available"]),
-                        "euler_number": int(existing["euler_number"]),
-                        "lh_surface_holes": int(existing["lh_surface_holes"]),
-                        "rh_surface_holes": int(existing["rh_surface_holes"]),
-                        "etiv_mm3": round(float(existing["etiv_mm3"]), 2),
-                        "ventricle_norm_etiv": round(float(existing["ventricle_norm_etiv"]), 6),
-                        "lh_mean_thickness_mm": round(float(existing["lh_mean_thickness_mm"]), 4),
-                        "rh_mean_thickness_mm": round(float(existing["rh_mean_thickness_mm"]), 4),
-                        "elapsed_s": round(time.monotonic() - t0, 2),
-                    }
-                )
+                rec_update: dict[str, Any] = {
+                    "status": "skipped_existing",
+                    "n_valid_rois": int(np.sum(existing["valid_roi_mask"])),
+                    "n_valid_cortical_rois": int(existing["n_valid_cortical_rois"]),
+                    "n_valid_subcortical_rois": int(existing["n_valid_subcortical_rois"]),
+                    "wg_pct_available": bool(existing["wg_pct_available"]),
+                    "euler_number": int(existing["euler_number"]),
+                    "lh_surface_holes": int(existing["lh_surface_holes"]),
+                    "rh_surface_holes": int(existing["rh_surface_holes"]),
+                    "etiv_mm3": round(float(existing["etiv_mm3"]), 2),
+                    "ventricle_norm_etiv": round(float(existing["ventricle_norm_etiv"]), 6),
+                    "lh_mean_thickness_mm": round(float(existing["lh_mean_thickness_mm"]), 4),
+                    "rh_mean_thickness_mm": round(float(existing["rh_mean_thickness_mm"]), 4),
+                    "elapsed_s": round(time.monotonic() - t0, 2),
+                }
+                if "sbtiv_mm3" in existing.files and math.isfinite(float(existing["sbtiv_mm3"])):
+                    rec_update["sbtiv_mm3"] = round(float(existing["sbtiv_mm3"]), 2)
+                if "sbtiv_first_visit_mm3" in existing.files and math.isfinite(
+                    float(existing["sbtiv_first_visit_mm3"])
+                ):
+                    rec_update["sbtiv_first_visit_mm3"] = round(
+                        float(existing["sbtiv_first_visit_mm3"]), 2
+                    )
+                if "icv_norm_source" in existing.files:
+                    rec_update["icv_norm_source"] = str(existing["icv_norm_source"])
+                if "ventricle_norm_sbtiv" in existing.files and math.isfinite(
+                    float(existing["ventricle_norm_sbtiv"])
+                ):
+                    rec_update["ventricle_norm_sbtiv"] = round(
+                        float(existing["ventricle_norm_sbtiv"]), 6
+                    )
+                if "ventricle_norm_sbtiv_first_visit" in existing.files and math.isfinite(
+                    float(existing["ventricle_norm_sbtiv_first_visit"])
+                ):
+                    rec_update["ventricle_norm_sbtiv_first_visit"] = round(
+                        float(existing["ventricle_norm_sbtiv_first_visit"]), 6
+                    )
+                base_record.update(rec_update)
             return base_record
         except Exception:
             pass
 
     lh_stats, rh_stats, lh_wg, rh_wg = (None, None, None, None)
-    if not overwrite or family == "destrieux":
+    if rebuild_npz_from_stats or not overwrite or family == "destrieux":
         lh_stats, rh_stats, lh_wg, rh_wg = _find_existing_stats_pair(
             session_tag=session_tag,
             stats_stem=stats_stem,
@@ -1408,7 +1576,7 @@ def process_single_session(sub_id: str, ses_id: str) -> dict[str, Any]:
     try:
         need_projection = lh_stats is None or rh_stats is None or aseg_path is None
         if need_projection:
-            if family != "schaefer":
+            if rebuild_npz_from_stats or family != "schaefer":
                 base_record["status"] = "missing_freesurfer"
                 base_record["error_message"] = (
                     f"Existing {stats_stem}.stats or aseg.stats not found for {session_tag}."
@@ -1502,6 +1670,10 @@ def process_single_session(sub_id: str, ses_id: str) -> dict[str, Any]:
                 rh_wg = cand_rh_wg if cand_rh_wg.is_file() else None
 
         assert lh_stats is not None and rh_stats is not None and aseg_path is not None
+        sbtiv_path = _find_sbtiv_stats_file(session_tag, sbtiv_dir, stats_backup_dir)
+        sbtiv_mm3 = parse_sbtiv_stats_file(sbtiv_path) if sbtiv_path is not None else None
+        sbtiv_first_visit_mm3 = _WORKER_STATE["subject_first_sbtiv"].get(sub_id, sbtiv_mm3)
+
         assembled = assemble_session_features(
             meta_df=_WORKER_STATE["meta_df"],
             lh_stats_path=lh_stats,
@@ -1509,6 +1681,9 @@ def process_single_session(sub_id: str, ses_id: str) -> dict[str, Any]:
             aseg_stats_path=aseg_path,
             lh_wg_path=lh_wg,
             rh_wg_path=rh_wg,
+            sbtiv_mm3=sbtiv_mm3,
+            sbtiv_first_visit_mm3=sbtiv_first_visit_mm3,
+            icv_source=icv_source,
         )
 
         output_dir.mkdir(parents=True, exist_ok=True)
@@ -1516,19 +1691,23 @@ def process_single_session(sub_id: str, ses_id: str) -> dict[str, Any]:
         np.savez_compressed(
             tmp_npz,
             node_features=assembled["node_features"],
-            node_feature_names=np.array(NODE_FEATURE_NAMES),
+            node_feature_names=np.asarray(list(assembled["node_feature_names"]), dtype=str),
             cortical_features=assembled["cortical_features"],
-            cortical_feature_names=np.array(CORTICAL_FEATURE_NAMES),
+            cortical_feature_names=np.asarray(list(CORTICAL_FEATURE_NAMES), dtype=str),
             subcortical_features=assembled["subcortical_features"],
-            subcortical_feature_names=np.array(SUBCORTICAL_FEATURE_NAMES),
+            subcortical_feature_names=np.asarray(list(SUBCORTICAL_FEATURE_NAMES), dtype=str),
             roi_names=_WORKER_STATE["roi_names_arr"],
             valid_roi_mask=assembled["valid_roi_mask"],
             wg_pct_available=np.bool_(assembled["wg_pct_available"]),
             n_valid_cortical_rois=np.int32(assembled["n_valid_cortical_rois"]),
             n_valid_subcortical_rois=np.int32(assembled["n_valid_subcortical_rois"]),
-            subject=np.array(f"sub-{sub_id}"),
-            session=np.array(f"ses-{ses_id}"),
-            atlas=np.array(_WORKER_STATE["atlas_name"]),
+            subject=np.array(f"sub-{sub_id}", dtype=str),
+            session=np.array(f"ses-{ses_id}", dtype=str),
+            atlas=np.array(_WORKER_STATE["atlas_name"], dtype=str),
+            sbtiv_mm3=np.float64(assembled["sbtiv_mm3"]),
+            sbtiv_first_visit_mm3=np.float64(assembled["sbtiv_first_visit_mm3"]),
+            icv_norm_mm3=np.float64(assembled["icv_norm_mm3"]),
+            icv_norm_source=np.array(assembled["icv_norm_source"], dtype=str),
             etiv_mm3=np.float64(assembled["etiv_mm3"]),
             euler_number=np.int32(assembled["euler_number"]),
             lh_euler_number=np.int32(assembled["lh_euler_number"]),
@@ -1539,6 +1718,10 @@ def process_single_session(sub_id: str, ses_id: str) -> dict[str, Any]:
             brainseg_vol_mm3=np.float64(assembled["brainseg_vol_mm3"]),
             brainseg_not_vent_mm3=np.float64(assembled["brainseg_not_vent_mm3"]),
             ventricle_choroid_vol_mm3=np.float64(assembled["ventricle_choroid_vol_mm3"]),
+            ventricle_norm_sbtiv=np.float32(assembled["ventricle_norm_sbtiv"]),
+            ventricle_norm_sbtiv_first_visit=np.float32(
+                assembled["ventricle_norm_sbtiv_first_visit"]
+            ),
             ventricle_norm_etiv=np.float32(assembled["ventricle_norm_etiv"]),
             cortex_vol_mm3=np.float64(assembled["cortex_vol_mm3"]),
             cerebral_wm_vol_mm3=np.float64(assembled["cerebral_wm_vol_mm3"]),
@@ -1561,7 +1744,28 @@ def process_single_session(sub_id: str, ses_id: str) -> dict[str, Any]:
                 "euler_number": assembled["euler_number"],
                 "lh_surface_holes": assembled["lh_surface_holes"],
                 "rh_surface_holes": assembled["rh_surface_holes"],
+                "sbtiv_mm3": (
+                    round(assembled["sbtiv_mm3"], 2)
+                    if math.isfinite(assembled["sbtiv_mm3"])
+                    else np.nan
+                ),
+                "sbtiv_first_visit_mm3": (
+                    round(assembled["sbtiv_first_visit_mm3"], 2)
+                    if math.isfinite(assembled["sbtiv_first_visit_mm3"])
+                    else np.nan
+                ),
+                "icv_norm_source": assembled["icv_norm_source"],
                 "etiv_mm3": round(assembled["etiv_mm3"], 2),
+                "ventricle_norm_sbtiv": (
+                    round(assembled["ventricle_norm_sbtiv"], 6)
+                    if math.isfinite(assembled["ventricle_norm_sbtiv"])
+                    else np.nan
+                ),
+                "ventricle_norm_sbtiv_first_visit": (
+                    round(assembled["ventricle_norm_sbtiv_first_visit"], 6)
+                    if math.isfinite(assembled["ventricle_norm_sbtiv_first_visit"])
+                    else np.nan
+                ),
                 "ventricle_norm_etiv": round(assembled["ventricle_norm_etiv"], 6),
                 "lh_mean_thickness_mm": round(assembled["lh_mean_thickness_mm"], 4),
                 "rh_mean_thickness_mm": round(assembled["rh_mean_thickness_mm"], 4),
@@ -1603,6 +1807,18 @@ def parse_args() -> argparse.Namespace:
         type=Path,
         default=DEFAULT_STATS_BACKUP_DIR,
         help="Directory holding backed-up `sub-*_ses-*/stats/aseg.stats` folders.",
+    )
+    parser.add_argument(
+        "--sbtiv-dir",
+        type=Path,
+        default=DEFAULT_SBTIV_DIR,
+        help="Directory holding SAMSEG `stats/<session_tag>/sbtiv.stats` files (default: extracted_freesurfer_stats/samseg_sbtiv).",
+    )
+    parser.add_argument(
+        "--icv-source",
+        choices=("sbtiv_first_visit", "sbtiv", "etiv"),
+        default="sbtiv_first_visit",
+        help="ICV measure used to normalize node_features volumes/areas (default: sbtiv_first_visit).",
     )
     parser.add_argument(
         "--output-dir",
@@ -1680,6 +1896,11 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Re-run surface projection and overwrite existing `.stats` and `.npz` files.",
     )
+    parser.add_argument(
+        "--rebuild-npz-from-stats",
+        action="store_true",
+        help="Rebuild `.npz` bundles and manifest purely from existing `.stats`, `aseg.stats`, and `sbtiv.stats` without calling FreeSurfer.",
+    )
     return parser.parse_args()
 
 
@@ -1693,7 +1914,16 @@ def main() -> None:
 
     annot_dir: Path | None = None
     if family == "schaefer":
-        annot_dir = prepare_schaefer_annots(n_cortical=n_cortical, atlas_cache_dir=args.atlas_cache_dir)
+        if args.rebuild_npz_from_stats:
+            candidate_annot = args.atlas_cache_dir / "schaefer_freesurfer_annot"
+            if (candidate_annot / f"lh.{stats_stem}.annot").is_file() and (
+                candidate_annot / f"rh.{stats_stem}.annot"
+            ).is_file():
+                annot_dir = candidate_annot
+        else:
+            annot_dir = prepare_schaefer_annots(
+                n_cortical=n_cortical, atlas_cache_dir=args.atlas_cache_dir
+            )
 
     meta_df = load_or_build_roi_metadata(
         atlas_name=args.atlas,
@@ -1709,7 +1939,7 @@ def main() -> None:
 
     backend: str | None = None
     container_bin: str | None = None
-    if family == "schaefer":
+    if family == "schaefer" and not args.rebuild_npz_from_stats:
         try:
             backend, container_bin = detect_execution_backend(
                 sif_image=args.sif_image,
@@ -1732,6 +1962,15 @@ def main() -> None:
     meta_df.to_csv(dest_atlas_tsv, sep="\t", index=False)
 
     all_sessions = load_sessions_list(args.sessions_list)
+    subject_first_sbtiv = precompute_subject_first_sbtiv(
+        all_sessions=all_sessions,
+        sbtiv_dir=args.sbtiv_dir,
+        stats_backup_dir=args.stats_backup_dir,
+    )
+    print(
+        f"ICV normalization: {args.icv_source} "
+        f"(first-visit sbTIV precomputed for {len(subject_first_sbtiv)} participants)"
+    )
     shard_sessions = select_shard(all_sessions, args.shard_index, args.num_shards)
     if args.limit is not None:
         shard_sessions = shard_sessions[: args.limit]
@@ -1749,6 +1988,9 @@ def main() -> None:
         family,
         str(args.freesurfer_dir),
         str(args.stats_backup_dir) if args.stats_backup_dir else None,
+        str(args.sbtiv_dir) if args.sbtiv_dir else None,
+        args.icv_source,
+        subject_first_sbtiv,
         str(output_dir),
         str(annot_dir) if annot_dir else None,
         str(args.sif_image),
@@ -1759,6 +2001,7 @@ def main() -> None:
         not args.no_wg_pct,
         not args.no_sync_backup_stats,
         args.overwrite,
+        args.rebuild_npz_from_stats,
     )
 
     results: list[dict[str, Any]] = []
